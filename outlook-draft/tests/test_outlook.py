@@ -208,6 +208,12 @@ def test_valid_new_spec_passes():
     {"subject": 5},
     {"body_html": ["<p>x</p>"]},
     {"mode": "reply", "reply_to_id": 7},
+    {"mailbox": "no-at-sign"},
+    {"mailbox": 5},
+    {"signature": "no"},
+    {"categories": "x"},
+    {"inline_images": {"card": "/missing.png"}},
+    {"inline_images": ["a"]},
 ])
 def test_invalid_spec_is_rejected(over, tmp_path):
     if over.get("attachments") == ["<DIR>"]:
@@ -348,7 +354,8 @@ def test_new_draft_payload_and_result():
     assert sent["toRecipients"] == [{"emailAddress": {"address": "ana@x.com"}}]
     assert sent["ccRecipients"] == [{"emailAddress": {"address": "bo@x.com"}}]
     assert out == {"id": "D1", "webLink": "https://outlook/D1", "subject": "Hello",
-                   "to": ["ana@x.com"], "cc": ["bo@x.com"], "attachments": [], "failed_attachments": []}
+                   "to": ["ana@x.com"], "cc": ["bo@x.com"], "attachments": [], "failed_attachments": [],
+                   "conversationId": None, "internetMessageId": None, "mailbox": None}
 
 
 def test_signature_is_appended(private_home):
@@ -431,7 +438,7 @@ def _reply_handler(draft_html=QUOTED, patch_status=200):
     def handler(m, u, d, h):
         if u.endswith("/createReply") or u.endswith("/createReplyAll"):
             return 201, {}, {"id": "R1", "webLink": "https://outlook/R1", "subject": "RE: Hello"}
-        if m == "GET" and "/me/messages/R1?" in u:
+        if m == "GET" and "/messages/R1?" in u:
             return 200, {}, {"body": {"contentType": "html", "content": draft_html},
                              "toRecipients": [{"emailAddress": {"name": "Ana", "address": "Ana@X.com"}}],
                              "ccRecipients": []}
@@ -460,6 +467,15 @@ def test_reply_inserts_after_body_tag_and_keeps_quote():
         "content": '<html><head></head><BODY class="x"><p>Thanks!</p><hr><p>Original from Ana</p></BODY></html>',
     }
     assert (out["id"], out["subject"], out["webLink"]) == ("R1", "RE: Hello", "https://outlook/R1")
+
+
+def test_reply_in_mailbox_uses_users_path_for_every_call():
+    fake = Fake(_reply_handler())
+    outlook.draft(graph(fake), _reply_spec(mailbox="shared@example.com", categories=["Tag A"], signature=False))
+    prefix = "/v1.0/users/shared@example.com/messages/"
+    assert [c.method for c in fake.calls] == ["POST", "GET", "PATCH"]
+    assert all(prefix in c.url for c in fake.calls)
+    assert fake.json(2)["categories"] == ["Tag A"]
 
 
 def test_reply_all_uses_create_reply_all():
@@ -681,7 +697,7 @@ def test_silent_hit_uses_cached_account(private_home, monkeypatch, capsys):
     assert outlook.main(["lookup", "Maria"], transport=fake) == 0
     assert fake.calls[0].headers["Authorization"] == "Bearer tok"
     assert ("init", "C", "https://login.microsoftonline.com/T") in log
-    assert ("silent", ("Mail.ReadWrite", "People.Read")) in log
+    assert ("silent", ("Mail.ReadWrite", "Mail.ReadWrite.Shared", "People.Read")) in log
 
 
 def test_login_goes_interactive_with_180s_timeout(private_home, monkeypatch, capsys):
@@ -849,3 +865,48 @@ def test_login_that_raises_says_how_to_retry(private_home, monkeypatch, capsys):
     assert outlook.main(["login"]) == 2
     message = json.loads(capsys.readouterr().err)["message"]
     assert "no response in 180 s" in message and "outlook.py login" in message
+
+
+# --- shared mailbox, inline images, categories, no signature -------------------
+
+def test_mailbox_draft_goes_to_users_path():
+    fake = Fake(lambda m, u, d, h: (201, {}, {"id": "D1", "conversationId": "C1", "internetMessageId": "<x@y>"}))
+    res = outlook.draft(graph(fake), {"mode": "new", "subject": "S", "mailbox": "shared@example.com", "signature": False})
+    assert fake.calls[0].url.endswith("/v1.0/users/shared@example.com/messages")
+    assert res["conversationId"] == "C1" and res["internetMessageId"] == "<x@y>"
+    assert res["mailbox"] == "shared@example.com"
+
+
+def test_inline_image_uses_given_content_id_on_mailbox_path(tmp_path):
+    img = tmp_path / "card.png"; img.write_bytes(b"png")
+    fake = Fake(lambda m, u, d, h: (201, {}, {"id": "D1"}))
+    outlook.draft(graph(fake), {"mode": "new", "subject": "S", "mailbox": "shared@example.com",
+                                "signature": False, "inline_images": {"card": str(img)}})
+    att = fake.json(1)
+    assert fake.calls[1].url.endswith("/users/shared@example.com/messages/D1/attachments")
+    assert att["isInline"] is True and att["contentId"] == "card"
+
+
+def test_failed_inline_image_is_partial(tmp_path):
+    img = tmp_path / "card.png"; img.write_bytes(b"png")
+    def handler(m, u, d, h):
+        if u.endswith("/attachments"):
+            return 500, {}, {"error": {"code": "x", "message": "boom"}}
+        return 201, {}, {"id": "D1"}
+    with pytest.raises(outlook.Partial) as e:
+        outlook.draft(graph(Fake(handler), []), {"mode": "new", "subject": "S", "inline_images": {"card": str(img)}})
+    assert e.value.result["failed_attachments"][0]["path"] == str(img)
+
+
+def test_signature_false_skips_signature_and_its_images(private_home):
+    (private_home / "signature.html").write_text('<p>SIG</p><img src="cid:logo.png">')
+    (private_home / "logo.png").write_bytes(b"png")
+    fake = Fake(lambda m, u, d, h: (201, {}, {"id": "D1"}))
+    outlook.draft(graph(fake), {"mode": "new", "subject": "S", "body_html": "<p>B</p>", "signature": False})
+    assert "SIG" not in fake.json(0)["body"]["content"] and len(fake.calls) == 1
+
+
+def test_categories_go_in_the_create_payload():
+    fake = Fake(lambda m, u, d, h: (201, {}, {"id": "D1"}))
+    outlook.draft(graph(fake), {"mode": "new", "subject": "S", "categories": ["Tag A"]})
+    assert fake.json(0)["categories"] == ["Tag A"]

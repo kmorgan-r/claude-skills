@@ -81,12 +81,24 @@ Private files live in `~/.claude/outlook-draft/`, never in the skill directory:
   "cc": [],
   "subject": "<new mode only>",
   "body_html": "<p>Hi Ana,</p><p>...</p>",
-  "attachments": ["C:/Users/me/reports/q3.pdf"]
+  "attachments": ["C:/Users/me/reports/q3.pdf"],
+  "mailbox": "shared@example.com",
+  "signature": false,
+  "categories": ["Tag A"],
+  "inline_images": {"card": "C:/Users/me/card.png"}
 }
 ```
 
 `mode` is `new`, `reply` or `replyAll`. In the reply modes, `to` and `cc` are
 added to the reply's existing recipients.
+
+The last four fields are optional. `mailbox` puts the draft in that shared
+mailbox's Drafts instead of the user's own (the user needs full access to it;
+`find` and `lookup` always use the user's own). `signature: false` skips
+`signature.html` and its images. `categories` sets Outlook categories, in the
+reply modes too. `inline_images` maps a content id to an image file, shown where
+the body has `<img src="cid:card">`; one that fails to attach makes the draft
+partial (exit 3), like a failed logo.
 
 ## Commands
 
@@ -94,7 +106,7 @@ added to the reply's existing recipients.
 |---|---|
 | `lookup "<name [company]>"` | Up to 5 `{name, email, company}` from the user's relevant people |
 | `find ["<query>"] [--sent] [--top N] [--full \| --html]` | Up to N (default 5) messages, drafts excluded; with no query, the newest in the Inbox (Sent Items with `--sent`). `--full` adds the new part of each body as text, `--html` as HTML |
-| `draft <spec.json>` | Creates the draft; prints `{id, webLink, subject, to, cc, attachments, failed_attachments}`. Run it with a Bash timeout of 600000 ms |
+| `draft <spec.json>` | Creates the draft; prints `{id, webLink, subject, to, cc, attachments, failed_attachments, conversationId, internetMessageId, mailbox}` (`mailbox` is the spec's, or null; the two ids are null when Graph omits them). Run it with a Bash timeout of 600000 ms |
 | `login` | Browser sign-in; replaces any account signed in before. Run it with a Bash timeout of 300000 ms |
 
 ## Setup (one-time)
@@ -106,7 +118,7 @@ admin):
    single tenant, redirect URI platform **Public client/native (mobile &
    desktop)** with `http://localhost`.
 2. **API permissions → Add a permission → Microsoft Graph → Delegated**:
-   `Mail.ReadWrite` and `People.Read` (keep the default `User.Read`), then
+   `Mail.ReadWrite`, `Mail.ReadWrite.Shared` and `People.Read` (keep the default `User.Read`), then
    **Grant admin consent**. Never add `Mail.Send`.
 3. Copy the **Application (client) ID** and **Directory (tenant) ID**. No client
    secret is needed.
