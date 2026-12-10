@@ -81,24 +81,25 @@ Private files live in `~/.claude/outlook-draft/`, never in the skill directory:
   "cc": [],
   "subject": "<new mode only>",
   "body_html": "<p>Hi Ana,</p><p>...</p>",
-  "attachments": ["C:/Users/me/reports/q3.pdf"],
-  "mailbox": "shared@example.com",
-  "signature": false,
-  "categories": ["Tag A"],
-  "inline_images": {"card": "C:/Users/me/card.png"}
+  "attachments": ["C:/Users/me/reports/q3.pdf"]
 }
 ```
 
 `mode` is `new`, `reply` or `replyAll`. In the reply modes, `to` and `cc` are
 added to the reply's existing recipients.
 
-The last four fields are optional. `mailbox` puts the draft in that shared
+Four more fields are optional; leave them out of a normal draft. Shared-mailbox
+example: `"mailbox": "shared@example.com", "signature": false,
+"categories": ["Tag A"], "inline_images": {"card": "C:/Users/me/card.png"}`.
+`mailbox` puts the draft in that shared
 mailbox's Drafts instead of the user's own (the user needs full access to it;
 `find` and `lookup` always use the user's own). `signature: false` skips
 `signature.html` and its images. `categories` sets Outlook categories, in the
 reply modes too. `inline_images` maps a content id to an image file, shown where
 the body has `<img src="cid:card">`; one that fails to attach makes the draft
-partial (exit 3), like a failed logo.
+partial (exit 3), like a failed logo. Reply modes with `mailbox` need a
+`reply_to_id` from that mailbox, because `find` searches only the signed-in
+user's own mailbox.
 
 ## Commands
 
@@ -120,6 +121,10 @@ admin):
 2. **API permissions → Add a permission → Microsoft Graph → Delegated**:
    `Mail.ReadWrite`, `Mail.ReadWrite.Shared` and `People.Read` (keep the default `User.Read`), then
    **Grant admin consent**. Never add `Mail.Send`.
+   Existing installs consented only to `Mail.ReadWrite` and `People.Read`: add
+   the delegated `Mail.ReadWrite.Shared` permission (admin consent where the
+   tenant requires it) and run `outlook.py login` once. Until then every
+   command fails with "Not signed in" (exit 2).
 3. Copy the **Application (client) ID** and **Directory (tenant) ID**. No client
    secret is needed.
 
