@@ -19,7 +19,7 @@ import urllib.parse
 import urllib.request
 
 GRAPH = "https://graph.microsoft.com/v1.0"
-SCOPES = ["Mail.ReadWrite", "People.Read"]
+SCOPES = ["Mail.ReadWrite", "Mail.ReadWrite.Shared", "People.Read"]
 SIMPLE_MAX = 3 * 1024 * 1024   # Graph: files under 3 MB go in one POST
 CHUNK = 10 * 320 * 1024        # upload-session chunk, under Graph's 4 MB per PUT
 MAX_ATTACHMENT = 150 * 1024 * 1024   # Graph's upload-session limit
@@ -143,6 +143,13 @@ def _rcpt(address):
     return {"emailAddress": {"address": address}}
 
 
+def _base(spec):
+    """Graph path prefix of the mailbox the draft goes into: the signed-in user's, or a shared one."""
+    if spec.get("mailbox"):
+        return "/users/" + urllib.parse.quote(spec["mailbox"], safe="@")
+    return "/me"
+
+
 def validate_spec(spec):
     if not isinstance(spec, dict):
         raise SpecError("spec must be a JSON object")
@@ -160,6 +167,19 @@ def validate_spec(spec):
         value = spec.get(key, [])
         if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
             raise SpecError(f"{key} must be a list of strings")
+    if spec.get("mailbox") is not None and not (isinstance(spec["mailbox"], str) and "@" in spec["mailbox"]):
+        raise SpecError("mailbox must be an email address")
+    if not isinstance(spec.get("signature", True), bool):
+        raise SpecError("signature must be true or false")
+    cats = spec.get("categories", [])
+    if not isinstance(cats, list) or not all(isinstance(c, str) for c in cats):
+        raise SpecError("categories must be a list of strings")
+    images = spec.get("inline_images", {})
+    if not isinstance(images, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in images.items()):
+        raise SpecError("inline_images must map content ids to file paths")
+    for path in images.values():
+        if not pathlib.Path(path).is_file():
+            raise SpecError(f"inline image is not a file: {path}")
     for path in spec.get("attachments", []):
         if not pathlib.Path(path).is_file():
             raise SpecError(f"attachment is not a file: {path}")
@@ -174,12 +194,12 @@ def read_spec(path):
         raise SpecError(f"cannot read spec {path}: {e}") from e
 
 
-def attach(graph, msg_id, path, inline=False):
+def attach(graph, msg_id, path, inline=False, content_id=None, base="/me"):
     p = pathlib.Path(path)
     size = p.stat().st_size
-    base = f"/me/messages/{_q(msg_id)}/attachments"
+    base = f"{base}/messages/{_q(msg_id)}/attachments"
     # an inline image shows where the body has <img src="cid:<its contentId>">
-    extra = {"isInline": True, "contentId": p.name} if inline else {}
+    extra = {"isInline": True, "contentId": content_id or p.name} if inline else {}
     if size < SIMPLE_MAX:
         graph.call("POST", base, {
             "@odata.type": "#microsoft.graph.fileAttachment",
@@ -236,42 +256,48 @@ def merge_recipients(existing, extra):
     return merged
 
 
-def _fill_reply(graph, draft_id, body, to, cc):
+def _fill_reply(graph, draft_id, body, to, cc, base, categories):
     current = graph.call(
-        "GET", f"/me/messages/{_q(draft_id)}?$select=body,toRecipients,ccRecipients",
+        "GET", f"{base}/messages/{_q(draft_id)}?$select=body,toRecipients,ccRecipients",
         headers={"Prefer": 'outlook.body-content-type="html"'},
     )
-    return graph.call("PATCH", f"/me/messages/{_q(draft_id)}", {
+    return graph.call("PATCH", f"{base}/messages/{_q(draft_id)}", {
         "body": {"contentType": "HTML", "content": insert_reply(current["body"]["content"], body)},
         "toRecipients": merge_recipients(current.get("toRecipients") or [], to),
         "ccRecipients": merge_recipients(current.get("ccRecipients") or [], cc),
+        **({"categories": categories} if categories else {}),
     })
 
 
 MAYBE_CREATED = " The draft may have been created anyway: check Outlook Drafts before running draft again."
 
 
-def _create(graph, spec, body, to, cc):
+def _create(graph, spec, body, to, cc, base):
     if spec["mode"] == "new":
-        return graph.call("POST", "/me/messages", {
+        return graph.call("POST", f"{base}/messages", {
             "subject": spec["subject"],
             "body": {"contentType": "HTML", "content": body},
             "toRecipients": [_rcpt(a) for a in to],
             "ccRecipients": [_rcpt(a) for a in cc],
+            **({"categories": spec["categories"]} if spec.get("categories") else {}),
         })
     action = "createReply" if spec["mode"] == "reply" else "createReplyAll"
-    return graph.call("POST", f"/me/messages/{_q(spec['reply_to_id'])}/{action}")
+    return graph.call("POST", f"{base}/messages/{_q(spec['reply_to_id'])}/{action}")
 
 
 def draft(graph, spec):
     validate_spec(spec)
-    sig_html, sig_images = signature()
+    sig_html, sig_images = signature() if spec.get("signature", True) else ("", [])
+    base = _base(spec)
     body = (spec.get("body_html") or "") + sig_html
     to, cc = spec.get("to", []), spec.get("cc", [])
     try:
-        msg = _create(graph, spec, body, to, cc)
+        msg = _create(graph, spec, body, to, cc, base)
         result = {"id": msg["id"], "webLink": msg.get("webLink"), "subject": msg.get("subject"),
-                  "to": [], "cc": [], "attachments": [], "failed_attachments": []}
+                  "to": [], "cc": [], "attachments": [], "failed_attachments": [],
+                  "conversationId": msg.get("conversationId"),
+                  "internetMessageId": msg.get("internetMessageId"),
+                  "mailbox": spec.get("mailbox")}
     except GraphError as e:
         if 400 <= e.status < 500:   # Graph refused the create: no draft exists
             raise
@@ -284,7 +310,7 @@ def draft(graph, spec):
     stage = "reply-body"
     try:
         if spec["mode"] != "new":
-            msg = _fill_reply(graph, result["id"], body, to, cc)
+            msg = _fill_reply(graph, result["id"], body, to, cc, base, spec.get("categories"))
         stage = "recipients"
         result["to"] = [_addr(r) for r in msg.get("toRecipients") or []]
         result["cc"] = [_addr(r) for r in msg.get("ccRecipients") or []]
@@ -292,12 +318,17 @@ def draft(graph, spec):
         raise Partial({**result, "stage": stage, "error": str(e)}) from e
     for path in sig_images:   # a missing logo is reported, not silently left as a broken image
         try:
-            attach(graph, result["id"], path, inline=True)
+            attach(graph, result["id"], path, inline=True, base=base)
         except Exception as e:
             result["failed_attachments"].append({"path": str(path), "error": str(e)})
+    for cid, path in spec.get("inline_images", {}).items():
+        try:
+            attach(graph, result["id"], path, inline=True, content_id=cid, base=base)
+        except Exception as e:
+            result["failed_attachments"].append({"path": path, "error": str(e)})
     for path in spec.get("attachments", []):
         try:
-            attach(graph, result["id"], path)
+            attach(graph, result["id"], path, base=base)
             result["attachments"].append(pathlib.Path(path).name)
         except Exception as e:
             result["failed_attachments"].append({"path": path, "error": str(e)})
